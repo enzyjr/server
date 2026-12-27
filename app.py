@@ -81,7 +81,8 @@ CORS(app,
      supports_credentials=True,
      origins=config.CORS_ORIGINS,
      allow_headers=["Content-Type", "Authorization", "Accept"],
-     methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"])
+     methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+     max_age=86400)   # the phone remembers the CORS check for a day instead of asking before every call
 
 # ==========================================
 # SOCKET.IO CONFIGURATION

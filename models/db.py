@@ -2,7 +2,7 @@ import os
 import pymysql
 from config import *
 import time
-from threading import Lock
+from threading import RLock
 
 def _ca_bundle():
     """CA file used to verify a TLS database (TiDB Cloud). DB_SSL_CA wins, then the system list."""
@@ -26,46 +26,129 @@ def _cursor_class():
     return AutoTableCursor
 
 
+# A pooled connection that has been idle for longer than this is pinged before it is used again
+# (one network round trip). Fresh ones are used straight away: over a remote database
+# (TiDB Cloud) every extra round trip is felt on the phone.
+IDLE_PING_AFTER = 20
+
+
+class PooledConnection:
+    """What db.get_connection() hands out: a thin wrapper around the real connection.
+
+    Why it exists - the routes were written as   conn = db.get_connection() ... (no return) ,
+    so ~130 call sites never gave their connection back and every such request opened a brand
+    new, encrypted connection to the database. Now the connection goes back to the pool by
+    itself when the request is done (or on conn.close() / db.return_connection(conn)),
+    whichever comes first, and only once.
+
+    Also: connections run in autocommit mode, so conn.commit() / conn.rollback() have nothing
+    to do unless a transaction was started with conn.begin() or conn.autocommit(False) -
+    outside of that they are skipped instead of costing a network round trip each.
+    """
+    __slots__ = ("_conn", "_db", "_released", "_txn", "_manual")
+
+    def __init__(self, conn, database):
+        self._conn = conn
+        self._db = database
+        self._released = False
+        self._txn = False        # conn.begin() was called
+        self._manual = False     # conn.autocommit(False) was called
+
+    def __getattr__(self, name):          # everything else is the real connection
+        if name in PooledConnection.__slots__:
+            raise AttributeError(name)
+        return getattr(self._conn, name)
+
+    def cursor(self, *args, **kwargs):
+        cur = self._conn.cursor(*args, **kwargs)
+        try:
+            cur._pool_owner = self        # the cursor keeps this wrapper alive, so the connection
+        except Exception:                 # cannot go back to the pool while a cursor still uses it
+            pass
+        return cur
+
+    def begin(self):
+        self._txn = True
+        return self._conn.begin()
+
+    def autocommit(self, value):
+        self._manual = not bool(value)
+        return self._conn.autocommit(value)
+
+    def commit(self):
+        if self._txn or self._manual:
+            self._conn.commit()
+        self._txn = False
+
+    def rollback(self):
+        if self._txn or self._manual:
+            self._conn.rollback()
+        self._txn = False
+
+    def close(self):                      # "close" = give it back to the pool
+        self._db.return_connection(self)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self._db.return_connection(self)
+        return False
+
+    def __del__(self):
+        try:
+            if not self._released:
+                self._db.return_connection(self)
+        except Exception:
+            pass
+
+
 class Database:
     _instance = None
-    _lock = Lock()
-    
+    _lock = RLock()
+
     def __new__(cls):
         if cls._instance is None:
             with cls._lock:
                 if cls._instance is None:
                     cls._instance = super(Database, cls).__new__(cls)
         return cls._instance
-    
+
     def __init__(self):
         self._connection = None
         self._last_used = 0
-        self._pool = []  # Connection pool
+        self._pool = []            # [(connection, time it was put back)]
         self._pool_size = 10
-        self._pool_lock = Lock()
-    
+        # re-entrant on purpose: a wrapper that is garbage collected can give its connection back
+        # while this same thread is inside one of the short locked sections below
+        self._pool_lock = RLock()
+
     def get_connection(self):
-        """Get a connection from the pool or create a new one"""
-        with self._pool_lock:
-            # Try to get an existing connection from the pool
-            while self._pool:
-                conn = self._pool.pop()
+        """A pooled connection (wrapped, see PooledConnection); a new one only if the pool is empty."""
+        return PooledConnection(self._take(), self)
+
+    def _take(self):
+        while True:
+            with self._pool_lock:
+                item = self._pool.pop() if self._pool else None
+            if item is None:
+                return self._create_connection()
+            conn, put_back = item
+            if getattr(conn, "open", True) is False:
+                continue
+            if time.time() - put_back > IDLE_PING_AFTER:
                 try:
-                    # Check if connection is still alive
-                    conn.ping(reconnect=False)
-                    self._last_used = time.time()
-                    return conn
+                    conn.ping(reconnect=False)       # idle for a while: make sure it is still alive
                 except Exception as e:
                     print(f"Connection invalid, discarding: {e}")
                     try:
                         conn.close()
-                    except:
+                    except Exception:
                         pass
                     continue
-            
-            # No valid connection in pool, create a new one
-            return self._create_connection()
-    
+            self._last_used = time.time()
+            return conn
+
     def _create_connection(self):
         """Create a new database connection"""
         if not DB_USER:
@@ -100,36 +183,56 @@ class Database:
             raise
 
     def return_connection(self, conn):
-        """Return a connection to the pool"""
+        """Give a connection back to the pool (safe to call more than once)."""
         if conn is None:
             return
-        
-        with self._pool_lock:
-            try:
+        reset = True
+        manual = False
+        if isinstance(conn, PooledConnection):
+            if conn._released:
+                return
+            conn._released = True
+            reset = conn._txn or conn._manual
+            manual = conn._manual
+            conn = conn._conn
+        try:
+            # a few money paths start their transaction on the raw connection (cursor.connection.begin());
+            # the server tells us for free (no network call) if one is still open - never pool it like that
+            if not reset and (getattr(conn, "server_status", 0) or 0) & 1:      # SERVER_STATUS_IN_TRANS
+                reset = True
+            if reset:
                 # a request that failed half-way must not leave a transaction (and its row locks) open
                 try:
                     conn.rollback()
                 except Exception:
                     pass
-                # Check if connection is still alive before returning
-                conn.ping(reconnect=False)
-                
-                # Add to pool if not full
-                if len(self._pool) < self._pool_size:
-                    self._pool.append(conn)
-                else:
-                    conn.close()
-            except Exception as e:
-                print(f"Connection invalid, closing: {e}")
-                try:
-                    conn.close()
-                except:
-                    pass
-    
+                if manual:
+                    try:
+                        conn.autocommit(True)
+                    except Exception:
+                        pass
+            if getattr(conn, "open", True) is False:
+                return                          # already closed (network error): drop it
+        except Exception as e:
+            print(f"Connection invalid, closing: {e}")
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return
+        with self._pool_lock:
+            if len(self._pool) < self._pool_size:
+                self._pool.append((conn, time.time()))
+                return
+        try:
+            conn.close()
+        except Exception:
+            pass
+
     def get_new_connection(self):
-        """Create a brand new connection (for backward compatibility)"""
-        return self._create_connection()
-    
+        """Kept for old callers; a pooled connection too (opening a new encrypted one each time was the slow part)."""
+        return self.get_connection()
+
     def close(self):
         """Used by app.py at shutdown (it called db.close() but only close_all() existed)."""
         self.close_all()
@@ -137,26 +240,26 @@ class Database:
     def close_all(self):
         """Close all connections in the pool"""
         with self._pool_lock:
-            for conn in self._pool:
-                try:
-                    conn.close()
-                except:
-                    pass
-            self._pool.clear()
+            items, self._pool = self._pool, []
             self._connection = None
+        for conn, _ in items:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 # Singleton instance
 db = Database()
 
 # For backward compatibility - create a new connection each time it's accessed
-# This is a property that returns a new connection
 def get_connection():
     return db.get_connection()
 
-# Keep this for backward compatibility but make it a function
-# This way existing imports still work
+# models/__init__.py imports this name (nothing uses it). It used to hold one connection for the whole
+# life of the server; now it only checks at start-up that the database answers, warms the pool with that
+# connection and keeps no connection of its own.
+connection = None
 try:
-    connection = db.get_connection()  # This will work but it's a single connection
+    db.return_connection(db.get_connection())
 except Exception as _e:               # database not reachable right now: still start, /health reports it
     print(f"⚠️ database not reachable at start-up: {_e}")
-    connection = None
