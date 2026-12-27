@@ -1,0 +1,5 @@
+.env
+.local_secret_*
+static/uploads/
+__pycache__/
+*.pyc
