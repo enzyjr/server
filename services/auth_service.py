@@ -99,15 +99,21 @@ def create_user(data):
         )
         conn.commit()
 
+        email_sent = True
         try:
             email_service.send_verification_email(email, code)
         except Exception as e:
+            email_sent = False
             print("Email error:", e)
 
+        # the account exists either way; say so honestly when the code could not be sent
+        # (the person lands on the verify screen and can tap Resend)
         return {
             "success": True,
-            "message": "Verification code sent to your email. Please verify your account.",
-            "email": email
+            "message": ("Verification code sent to your email. Please verify your account." if email_sent
+                        else "Account created, but the verification code could not be sent. Tap Resend on the next screen."),
+            "email": email,
+            "email_sent": email_sent
         }
 
 

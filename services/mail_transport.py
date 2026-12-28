@@ -45,4 +45,10 @@ def send(to_email, subject, text=None, html=None):
     if r.status_code not in (200, 201, 202):
         # the API key is never printed; Brevo's answer says what is wrong (unverified sender, bad key, ...)
         raise RuntimeError(f"Brevo refused the email ({r.status_code}): {r.text[:300]}")
+    # Brevo's own id for this email: look it up under Transactional > Logs to see delivered / blocked / deferred
+    try:
+        mid = r.json().get("messageId", "")
+    except Exception:
+        mid = ""
+    print(f"📨 Brevo accepted the email to {to_email} (messageId {mid or 'n/a'})", flush=True)
     return True
