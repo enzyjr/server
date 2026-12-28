@@ -188,17 +188,65 @@ def before(conn, query):
         ensure(conn, m.group(1))
 
 
+# "MySQL server has gone away" / "Lost connection to MySQL server (during query)" and the error pymysql
+# raises when it is used after being closed
+_LOST_CONNECTION = (2006, 2013, 2055)
+_READ_ONLY = re.compile(r"\s*\(?\s*(?:SELECT|SHOW|WITH|DESCRIBE|EXPLAIN)\b", re.I)
+_NOT_REPEATABLE = re.compile(r"LAST_INSERT_ID|GET_LOCK|RELEASE_LOCK|FOR\s+UPDATE|FOR\s+SHARE|SLEEP\(", re.I)
+
+
+def _connection_lost(err):
+    if isinstance(err, pymysql.err.OperationalError) and err.args and err.args[0] in _LOST_CONNECTION:
+        return True
+    iface = getattr(pymysql.err, "InterfaceError", None)
+    return bool(iface and isinstance(err, iface) and err.args and err.args[0] in (0, "0"))
+
+
 class AutoTableCursor(pymysql.cursors.DictCursor):
-    """DictCursor that creates a missing table and retries once."""
+    """DictCursor that creates a missing table and retries once.
+
+    It also survives a pooled connection the database closed behind our back (TiDB Cloud restarts or
+    replaces servers now and then): the connection is re-opened and the statement runs once more -
+    but only when that cannot repeat something. Never inside a transaction (its earlier statements died
+    with the connection). A read is always safe to repeat. A write is repeated only if it was the first
+    statement on a connection that had been sitting in the pool, because then the connection was already
+    dead before the statement was sent.
+    """
 
     def execute(self, query, args=None):
         before(self.connection, query)
         try:
-            return super().execute(query, args)
+            result = super().execute(query, args)
         except pymysql.MySQLError as e:
             if recover(self.connection, e, query):
-                return super().execute(query, args)
-            raise
+                result = super().execute(query, args)
+            elif _connection_lost(e) and self._can_repeat(query):
+                print(f"database connection was lost ({e.args[0]}), reconnecting and repeating the statement once")
+                self.connection.ping(reconnect=True)
+                result = super().execute(query, args)
+            else:
+                raise
+        try:
+            self.connection._pool_fresh = False
+        except Exception:
+            pass
+        return result
+
+    def _can_repeat(self, query):
+        conn = self.connection
+        if conn is None:
+            return False
+        owner = getattr(self, "_pool_owner", None)
+        if owner is not None and (getattr(owner, "_txn", False) or getattr(owner, "_manual", False)):
+            return False
+        if (getattr(conn, "server_status", 0) or 0) & 1:               # inside a transaction
+            return False
+        text = query if isinstance(query, str) else ""
+        if _NOT_REPEATABLE.search(text):
+            return False
+        if _READ_ONLY.match(text):
+            return True
+        return bool(getattr(conn, "_pool_fresh", False))
 
 
 def migrate_legacy_names(conn):

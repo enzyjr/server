@@ -1,4 +1,5 @@
 import os
+import select
 import pymysql
 from config import *
 import time
@@ -30,6 +31,23 @@ def _cursor_class():
 # (one network round trip). Fresh ones are used straight away: over a remote database
 # (TiDB Cloud) every extra round trip is felt on the phone.
 IDLE_PING_AFTER = 20
+
+
+def _peer_closed(conn):
+    """True if the database already hung up on this connection. Costs no network round trip: an idle
+    connection has nothing to read, so a socket that is 'readable' has been closed (or is out of step)
+    by the other side. This is what happens to every pooled connection when TiDB Cloud restarts or
+    replaces a server, so such a connection must never be handed out."""
+    if not hasattr(conn, "_sock"):            # not a pymysql connection: cannot tell, assume it is fine
+        return False
+    sock = conn._sock
+    if sock is None:                          # pymysql sets it to None once the connection is closed
+        return True
+    try:
+        readable, _, _ = select.select([sock], [], [], 0)
+        return bool(readable)
+    except Exception:
+        return False              # the check itself failed: use it; the retry in the cursor covers a dead one
 
 
 class PooledConnection:
@@ -136,6 +154,13 @@ class Database:
             conn, put_back = item
             if getattr(conn, "open", True) is False:
                 continue
+            if _peer_closed(conn):                   # the server closed it while it sat in the pool
+                print("Connection closed by the database, discarding it")
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                continue
             if time.time() - put_back > IDLE_PING_AFTER:
                 try:
                     conn.ping(reconnect=False)       # idle for a while: make sure it is still alive
@@ -147,6 +172,7 @@ class Database:
                         pass
                     continue
             self._last_used = time.time()
+            conn._pool_fresh = True                  # no statement has run on it since it left the pool
             return conn
 
     def _create_connection(self):

@@ -173,6 +173,37 @@ def get_likes_stats():
 
 
 # ==========================================
+# CONGRATULATION CARD IMAGE (only when the user taps Download)
+# ==========================================
+
+@likes_bp.route("/likes/card/image", methods=["POST"])
+def get_card_image():
+    user_id = get_user_id_from_request()
+    if not user_id:
+        return jsonify({'success': False, 'message': 'Unauthorized'}), 401
+    data = request.get_json(silent=True) or {}
+    try:
+        card_id = int(data.get('card_id'))
+    except (TypeError, ValueError):
+        return jsonify({'success': False, 'message': 'Card not found'}), 404
+    country_name = str(data.get('country_name') or '').strip()[:100] or None
+    stamp = str(data.get('stamp') or '').strip()[:60] or None     # "On 27 Dec 2026, 4:07 PM" as the app shows it
+    conn = db.get_connection()
+    try:
+        with conn.cursor() as cursor:
+            url = rank_service.make_card_image(conn, cursor, user_id, card_id, country_name, stamp)
+        if not url:
+            return jsonify({'success': False, 'message': 'Card not found'}), 404
+        return jsonify({'success': True, 'url': url}), 200
+    except Exception as e:
+        print(f"Error in get_card_image: {e}")
+        import traceback; traceback.print_exc()
+        return jsonify({'success': False, 'message': 'Could not make the card image'}), 500
+    finally:
+        db.return_connection(conn)
+
+
+# ==========================================
 # COUNTRY TOP
 # ==========================================
 

@@ -174,7 +174,7 @@ SHEET_TOP = 1060          # where the white bottom sheet starts
 SHEET_RADIUS = 96
 
 
-def render_card(position, fullname, country=None, when=None, direction="up"):
+def render_card(position, fullname, country=None, when=None, direction="up", stamp=None):
     """Congratulation card (1080x2000).
 
     Top: dark gradient with a huge medal (gold / silver / bronze / dark) whose number is
@@ -248,8 +248,9 @@ def render_card(position, fullname, country=None, when=None, direction="up"):
         y += _centered(d, y, line, f_sub, SOFT) + 20
     y += 18
 
-    when = when or datetime.now()
-    stamp = "On " + when.strftime("%d %b %Y, ") + when.strftime("%I:%M %p").lstrip("0")
+    if not stamp:     # the app sends the text it shows on screen (in the user's own time); else the stored time
+        when = when or datetime.now()
+        stamp = "On " + when.strftime("%d %b %Y, ") + when.strftime("%I:%M %p").lstrip("0")
     y += _centered(d, y, stamp, _font(44), MUTED) + 84
 
     name = (fullname or "").strip() or "Pinswipe user"
@@ -279,10 +280,10 @@ def render_card(position, fullname, country=None, when=None, direction="up"):
     return bg
 
 
-def create_card_image(user_id, position, fullname, country=None, static_dir=None, direction="up"):
+def create_card_image(user_id, position, fullname, country=None, static_dir=None, direction="up", when=None, stamp=None):
     """Renders the card and stores it (Cloudinary or local disk). Returns the URL to save.
     `static_dir` is kept only so old callers keep working."""
-    img = render_card(position, fullname, country, direction=direction)
+    img = render_card(position, fullname, country, when=when, direction=direction, stamp=stamp)
     fname = f"rank_{int(user_id)}_{int(position)}_{uuid.uuid4().hex[:8]}.png"
     buf = io.BytesIO()
     img.save(buf, "PNG", optimize=True)
@@ -504,43 +505,73 @@ def schedule_sync(country):
     threading.Thread(target=_runner, args=(country, _static_dir()), daemon=True).start()
 
 
+def _stamp(ca):
+    return ca.strftime("%Y-%m-%d %H:%M:%S") if hasattr(ca, "strftime") else str(ca)
+
+
 def get_card_for_position(conn, cursor, user_id, position, country=None):
-    """The user's most recent card for EXACTLY their current position
+    """The details of the user's most recent card for EXACTLY their current position
     (position 1 -> a card showing 1, position 2 -> a card showing 2 ...).
-    If there is none yet and the position is inside the top 35, one is drawn now."""
+    Nothing is drawn here: the app shows the card itself from these details, and the PNG is only
+    made when the user taps Download (see make_card_image). image_url stays '' until then.
+    If there is no card for this position yet (and it is inside the top 35) the row is added now."""
     if not position or int(position) > TOP_LIMIT:
         return None
     position = int(position)
     try:
         ensure_tables(cursor)
-        cursor.execute(
-            "SELECT id, position, image_url, created_at FROM position_card_images "
-            "WHERE user_id=%s AND position=%s ORDER BY id DESC LIMIT 1", (user_id, position))
+        sel = ("SELECT id, position, image_url, country, direction, created_at FROM position_card_images "
+               "WHERE user_id=%s AND position=%s ORDER BY id DESC LIMIT 1")
+        cursor.execute(sel, (user_id, position))
         row = cursor.fetchone()
         if not row:
-            cursor.execute("SELECT fullname FROM users WHERE id=%s", (user_id,))
-            u = cursor.fetchone() or {}
-            url = create_card_image(user_id, position, u.get("fullname"), country)
             cursor.execute(
                 "INSERT INTO position_card_images (user_id, position, country, image_url, direction) "
-                "VALUES (%s,%s,%s,%s,'up')", (user_id, position, country, url))
+                "VALUES (%s,%s,%s,'','up')", (user_id, position, country))
             conn.commit()
-            cursor.execute(
-                "SELECT id, position, image_url, created_at FROM position_card_images "
-                "WHERE user_id=%s AND position=%s ORDER BY id DESC LIMIT 1", (user_id, position))
+            cursor.execute(sel, (user_id, position))
             row = cursor.fetchone()
         if not row:
             return None
-        ca = row["created_at"]
+        cursor.execute("SELECT fullname FROM users WHERE id=%s", (user_id,))
+        u = cursor.fetchone() or {}
         return {
             "id": int(row["id"]),
             "position": int(row["position"]),
-            "url": row["image_url"],
-            "created_at": ca.strftime("%Y-%m-%d %H:%M:%S") if hasattr(ca, "strftime") else str(ca),
+            "url": row["image_url"] or None,
+            "country": row.get("country") or country,
+            "direction": row.get("direction") or "up",
+            "fullname": (u.get("fullname") or "").strip(),
+            "created_at": _stamp(row["created_at"]),
         }
     except Exception as e:
         _log(f"get_card_for_position failed: {e}")
         return None
+
+
+def make_card_image(conn, cursor, user_id, card_id, country_name=None, stamp=None):
+    """Draws the PNG of one of the user's cards the first time it is asked for (Download),
+    stores it and remembers the URL. Later calls return the stored one. None when the card is not theirs."""
+    ensure_tables(cursor)
+    sel = ("SELECT id, position, image_url, country, direction, created_at FROM position_card_images "
+           "WHERE id=%s AND user_id=%s")
+    cursor.execute(sel, (card_id, user_id))
+    row = cursor.fetchone()
+    if not row:
+        return None
+    if row["image_url"]:
+        return row["image_url"]
+    cursor.execute("SELECT fullname FROM users WHERE id=%s", (user_id,))
+    u = cursor.fetchone() or {}
+    when = row["created_at"] if hasattr(row["created_at"], "strftime") else None
+    url = create_card_image(user_id, int(row["position"]), u.get("fullname"),
+                            country_name or row.get("country"), direction=row.get("direction") or "up", when=when,
+                            stamp=stamp)
+    cursor.execute("UPDATE position_card_images SET image_url=%s WHERE id=%s AND image_url=''", (url, card_id))
+    conn.commit()
+    cursor.execute(sel, (card_id, user_id))                 # two taps at once: both get the stored one
+    again = cursor.fetchone()
+    return (again or {}).get("image_url") or url
 
 
 def get_trend(cursor, user_id):
